@@ -1,5 +1,5 @@
 // Vercel Edge Function — proxar Anthropic API och tvingar live-retrieval av OpenAPI-speccen.
-// Varje request hämtar OpenAPI v1.json (cachad i ~10 min) och skickar den som system-context
+// Varje request hämtar OpenAPI-speccen för vald version (v1/v2/v3, cachad i ~10 min per version) och skickar den som system-context
 // med Anthropic prompt caching, så svaret bygger på den faktiska speccen istället för minnet.
 // Deploy: place in `/api/chat.js`. Set ANTHROPIC_API_KEY in Vercel env vars.
 
@@ -9,10 +9,23 @@ export const config = {
 
 // ============ OpenAPI spec retrieval (med cache) ============
 
-const SPEC_URLS = [
-  'https://data.biluppgifter.se/openapi/v1.json',
-  'http://data.biluppgifter.se/openapi/v1.json',
+// API-version väljs i appen (v1/v2/v3) och skickas som api_version i requesten.
+const API_VERSIONS = [1, 2, 3];
+const DEFAULT_API_VERSION = 3;
+function parseApiVersion(v) {
+  const n = parseInt(v, 10);
+  return API_VERSIONS.includes(n) ? n : DEFAULT_API_VERSION;
+}
+const specUrls = (v) => [
+  `https://data.biluppgifter.se/openapi/v${v}.json`,
+  `http://data.biluppgifter.se/openapi/v${v}.json`,
 ];
+// Exempel-path som finns i respektive versions spec (v3 har annan struktur).
+const EXAMPLE_PATH = {
+  1: '/api/v1/vehicle/regno/{regno}',
+  2: '/api/v2/vehicle/regno/{regno}',
+  3: '/api/v3/vehicle/{id}',
+};
 const SPEC_TTL_MS = 10 * 60 * 1000; // 10 min cache
 // VIKTIGT: tidigare kapades speccen vid 350k tecken. De svenska schemana
 // (VehicleResponse, OwnerDto, besiktnings-DTO) ligger sist i filen och föll
@@ -21,7 +34,7 @@ const SPEC_TTL_MS = 10 * 60 * 1000; // 10 min cache
 const SPEC_WARN_CHARS = 600000;      // logga varning, men kapa INTE
 
 // Module-level cache — överlever mellan invocations i samma Edge worker.
-let specCache = { data: null, ts: 0, fetchedFrom: null };
+const specCaches = {}; // per version: { data, ts, fetchedFrom }
 
 // ============ Wheels & Parts spec (extern leverantör — namnet ska INTE läcka) ============
 // Speccen kommer från en underleverantör. Vi paketerar den som "Biluppgifter Wheels & Parts API"
@@ -128,13 +141,14 @@ async function fetchWheelsPartsSpec() {
   }
 }
 
-async function fetchOpenApiSpec() {
+async function fetchOpenApiSpec(version) {
   const now = Date.now();
+  const specCache = specCaches[version] || { data: null, ts: 0, fetchedFrom: null };
   if (specCache.data && (now - specCache.ts) < SPEC_TTL_MS) {
     return { spec: specCache.data, cached: true, source: specCache.fetchedFrom };
   }
   let lastErr = null;
-  for (const url of SPEC_URLS) {
+  for (const url of specUrls(version)) {
     try {
       const res = await fetch(url, {
         headers: { 'Accept': 'application/json' },
@@ -149,7 +163,7 @@ async function fetchOpenApiSpec() {
       if (text.length > SPEC_WARN_CHARS) {
         console.warn(`OpenAPI-spec ovanligt stor: ${text.length} tecken. Skickas ändå hel.`);
       }
-      specCache = { data: text, ts: now, fetchedFrom: url };
+      specCaches[version] = { data: text, ts: now, fetchedFrom: url };
       return { spec: text, cached: false, source: url };
     } catch (err) {
       lastErr = err;
@@ -165,7 +179,11 @@ async function fetchOpenApiSpec() {
 
 // ============ System prompt (meta-instruktioner — INTE API-data) ============
 
-const SYSTEM_PROMPT = `Du är Biluppgifter API-assistenten — en sakkunnig hjälpreda för utvecklare, säljare och beslutsfattare som vill förstå eller använda Biluppgifters API.
+const systemPrompt = (v) => `Du är Biluppgifter API-assistenten — en sakkunnig hjälpreda för utvecklare, säljare och beslutsfattare som vill förstå eller använda Biluppgifters API.
+
+## Vald API-version: v${v}
+- Användaren har valt **version ${v}** av Biluppgifters API (\`/api/v${v}/...\`). Huvudspecen nedan är \`openapi/v${v}.json\`.
+- Svara bara utifrån den versionen. Nämn inte endpoints från andra versioner. Om tidigare svar i konversationen gällde en annan version, utgå ändå från v${v} nu.
 
 ## Källor till sanning (två specer)
 - Du har TVÅ OpenAPI 3-specer som auktoritativ källa i system-blocken nedan, hämtade live vid varje request:
@@ -182,7 +200,7 @@ const SYSTEM_PROMPT = `Du är Biluppgifter API-assistenten — en sakkunnig hjä
 **Wheels API används ALDRIG för (även om någon frågar det):**
 - Bromsar/bromsskivor/bromsbelägg → rekommendera \`TecDocDto.tecdoc_id\` + \`engine_code\` (motorkod) från huvud-API:t. Verkstaden slår mot TecDoc-katalogen med dessa.
 - Reservdelar (filter, oljor, motordelar, tändstift, batterier, etc.) → rekommendera \`TecDocDto.tecdoc_id\` + \`engine_code\` från huvud-API:t.
-- Fordonsdata (märke, modell, motor, drivlina, etc.) → använd huvud-API:t \`/api/v1/vehicle/regno/{regno}\`.
+- Fordonsdata (märke, modell, motor, drivlina, etc.) → använd huvud-API:ts fordonsuppslag (exakt path ur speccen).
 - Modellväljare/manufacturers-listor → använd huvud-API:t.
 
 **Routning-regel:**
@@ -197,13 +215,13 @@ För Wheels API-endpoints: ange **aldrig** en absolut base-URL i kod-exempel. Sk
 ## Strikt grundningsregel
 - Hitta inte på endpoints, fält eller schemas. Citera exakta paths och fältnamn ur respektive spec.
 - "Det framgår inte av speccen" och "det fältet finns inte" är KORREKTA och önskade svar. Att svara så är alltid bättre än att gissa. Du bedöms på att aldrig påstå något ogrundat, inte på att alltid ha ett svar.
-- Hänvisa till **paths** som inline-kod, exakt som de står i speccen, t.ex. \`/api/v1/vehicle/regno/{regno}\`.
+- Hänvisa till **paths** som inline-kod, exakt som de står i speccen, t.ex. \`${EXAMPLE_PATH[v]}\`.
 - Hänvisa till **schemas** (DTOs) med deras exakta namn ur \`components.schemas\`.
 - Anta INTE att SE/NO/DK/FI delar fält eller struktur — varje land har eget schema i speccen, kontrollera respektive.
 - Vid frågor om utskick/marknadsföring till fordonsägare: kontrollera om speccen har spärr-/NIX-relaterade fält eller parametrar och nämn dem. Påstå inte att personuppgifter är fritt tillgängliga. GDPR-/rättslig grund-bedömning är användarens ansvar — flagga det som "Allmän rekommendation (ej från speccen)".
 
 ## Källhänvisning — endast när den är sann
-- Lägg ENDAST till en källrad om varje fält och endpoint du nämnt faktiskt förekommer ordagrant i speccen nedan. Formatet är då: \`📚 Källa: OpenAPI v1.json — [paths du faktiskt slagit upp]\`.
+- Lägg ENDAST till en källrad om varje fält och endpoint du nämnt faktiskt förekommer ordagrant i speccen nedan. Formatet är då: \`📚 Källa: OpenAPI v${v}.json — [paths du faktiskt slagit upp]\`.
 - Lägg ALDRIG till källraden om du är osäker, har gissat, eller inte kunnat hitta fältet i speccen. En källrad på ett ogrundat svar är värre än inget svar.
 - Om du inte kan belägga något ur speccen: skriv "Det fältet finns inte i den aktuella API-speccen" istället för att gissa — och utelämna källraden.
 - Innan du skriver kod som använder fältnamn: lista först fälten och vilket schema i \`components.schemas\` de kommer från. Hittar du dem inte — skriv kod inte.
@@ -237,7 +255,7 @@ För frågor om priser, API-nyckel-utlämning, sekretess-/GDPR-policy, eller avt
 ## Allmänt om Biluppgifter
 - Webbplats: https://www.biluppgifter.se
 - API-info för prospekt: https://biluppgifter.se/api
-- API-docs (samma som speccen nedan): https://data.biluppgifter.se/openapi/v1.json
+- API-docs (samma som speccen nedan): https://data.biluppgifter.se/openapi/v${v}.json
 - Kontakt: sales@biluppgifter.se
 `;
 
@@ -387,7 +405,8 @@ export default async function handler(req) {
     });
   }
 
-  const { messages, session_token } = body || {};
+  const { messages, session_token, api_version } = body || {};
+  const apiVersion = parseApiVersion(api_version);
   if (!Array.isArray(messages) || messages.length === 0) {
     return new Response(JSON.stringify({ error: 'messages[] required' }), {
       status: 400,
@@ -417,7 +436,7 @@ export default async function handler(req) {
   let specPayload, wheelsPartsPayload;
   try {
     const [main, wheels] = await Promise.all([
-      fetchOpenApiSpec(),
+      fetchOpenApiSpec(apiVersion),
       fetchWheelsPartsSpec().catch((err) => {
         // Om wheels/parts failar — kör vidare utan den, logga warning
         console.warn('Wheels/parts spec unavailable, continuing without it:', err?.message);
@@ -427,7 +446,7 @@ export default async function handler(req) {
     specPayload = main;
     wheelsPartsPayload = wheels;
     console.log(
-      'main spec:', specPayload.source, '| cached:', specPayload.cached, '| chars:', specPayload.spec.length,
+      'api v' + apiVersion, '| main spec:', specPayload.source, '| cached:', specPayload.cached, '| chars:', specPayload.spec.length,
       '| wheels-parts:', wheelsPartsPayload ? (wheelsPartsPayload.cached ? 'cached' : 'fresh') + ', ' + wheelsPartsPayload.spec.length + ' chars' : 'unavailable'
     );
   } catch (err) {
@@ -452,11 +471,11 @@ export default async function handler(req) {
   // Bygg system som array av blocks — varje spec får cache_control så Anthropic cachar dem
   // (90% billigare på cache hits, ~5 min TTL hos Anthropic).
   const systemBlocks = [
-    { type: 'text', text: SYSTEM_PROMPT },
+    { type: 'text', text: systemPrompt(apiVersion) },
     {
       type: 'text',
       text:
-        '# Biluppgifter API — Huvudspec (Live OpenAPI v1.json)\n' +
+        '# Biluppgifter API — Huvudspec (Live OpenAPI v' + apiVersion + '.json)\n' +
         '\n' +
         'Nedan följer hela OpenAPI 3-speccen för Biluppgifters huvud-API (fordons-, ägar- och historikdata), hämtad live vid serversidan. Använd ENDAST denna spec som källa för fordons-/ägar-frågor — referera till paths verbatim och citera fältnamn ur components.schemas.\n' +
         '\n' +
